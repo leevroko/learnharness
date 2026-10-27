@@ -17,6 +17,7 @@ import { chatGPTStream } from "./chatgpt-stream.ts";
 import type { ChatGPTDispatchLifecycle } from "./chatgpt-request-cycle.ts";
 import { nativeSubscriptionId, nativeSubscriptionModel } from "./subscription-bridge.ts";
 import { nativeSubscriptionStream } from "./subscription-stream.ts";
+import { routeraiProvider } from "./routerai.ts";
 
 /** App identity is immutable and shared by Models and every native Agent.
  * Agent's default Pi attribution otherwise overrides the Models identity. */
@@ -57,11 +58,15 @@ let collection: ReturnType<typeof createModels> | undefined;
  *  the environment (the keys seam reflects file-saved keys into env), and
  *  a provider with no key simply fails its stream with "not configured" —
  *  honest, late, and unreachable through the picker, which gates on
- *  keyPresent. */
+ *  keyPresent.
+ *
+ *  Fork addition (leevroko, 2026-10-27): the non-builtin RouterAI
+ *  provider (src/agent/routerai.ts) registers beside the builtins below. */
 export function piModels() {
 	if (!collection) {
 		collection = createModels({ identity: APP_IDENTITY });
 		for (const provider of builtinProviders()) collection.setProvider(provider);
+		collection.setProvider(routeraiProvider());
 	}
 	return collection;
 }

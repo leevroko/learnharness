@@ -37,6 +37,11 @@ const EXCLUDED_PROVIDERS = new Set([
 	"cloudflare-ai-gateway",
 ]);
 
+/** Fork-local rows (leevroko): providers the fork registers itself, not
+ * pi-ai builtins. The exact-equality pin below filters them out (they
+ * cannot be derived from pi-ai) and a dedicated test pins their shape. */
+const FORK_LOCAL_PROVIDERS = new Set(["routerai"]);
+
 /** A proxy env where EVERY var name resolves truthy — findEnvKeys then
  *  returns every env var the provider reads as an API-key source. */
 const truthyEnv = new Proxy({} as Record<string, string>, {
@@ -62,7 +67,7 @@ function deriveProviders() {
 describe("AUTH_PROVIDER_KEYS — the no-drift pin against pi-ai", () => {
 	it("is EXACTLY pi-ai's plain-key provider table (id, envVar, label), exclusions applied", () => {
 		const truth = deriveProviders();
-		const mine = [...AUTH_PROVIDER_KEYS].sort((a, b) => a.id.localeCompare(b.id));
+		const mine = [...AUTH_PROVIDER_KEYS].filter((p) => !FORK_LOCAL_PROVIDERS.has(p.id)).sort((a, b) => a.id.localeCompare(b.id));
 		assert.deepEqual(
 			mine.map((p) => [p.id, p.envVar, p.label]),
 			truth.map((p) => [p.id, p.envVar, p.label]),
@@ -82,6 +87,13 @@ describe("AUTH_PROVIDER_KEYS — the no-drift pin against pi-ai", () => {
 		const row = AUTH_PROVIDER_KEYS.find((p) => p.id === "openrouter");
 		assert.ok(row);
 		assert.equal(row.envVar, "OPENROUTER_API_KEY");
+	});
+
+	it("the fork-local routerai row exists with the expected shape", () => {
+		const row = AUTH_PROVIDER_KEYS.find((p) => p.id === "routerai");
+		assert.ok(row, "routerai must stay in the table (fork provider, src/agent/routerai.ts)");
+		assert.equal(row!.envVar, "ROUTERAI_API_KEY");
+		assert.equal(row!.label, "RouterAI");
 	});
 
 	it("isProviderEnvVar: exactly the table's distinct env vars", () => {

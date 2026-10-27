@@ -83,6 +83,11 @@ export interface AuthProviderInfo {
  * no env-key (naturally absent). Providers sharing one env var (moonshotai
  * / moonshotai-cn, opencode / opencode-go, the qwen-token-plan pair,
  * xiaomi variants) each keep their own row — the UI groups as it wishes.
+ *
+ * FORK ADDITION (leevroko, 2026-10-27): routerai is NOT a pi-ai builtin —
+ * the fork registers the provider itself (src/agent/routerai.ts); this row
+ * makes its key writable/present through the same seam.
+ * tests/auth-provider-keys.test.ts accounts for it explicitly.
  */
 export const AUTH_PROVIDER_KEYS: readonly AuthProviderInfo[] = [
 	{ id: "ant-ling", envVar: "ANT_LING_API_KEY", label: "Ant Ling" },
@@ -110,6 +115,7 @@ export const AUTH_PROVIDER_KEYS: readonly AuthProviderInfo[] = [
 	{ id: "qwen-token-plan-cn", envVar: "QWEN_TOKEN_PLAN_CN_API_KEY", label: "Qwen Token Plan CN" },
 	{ id: "qwen-token-plan-individual", envVar: "QWEN_TOKEN_PLAN_API_KEY", label: "Qwen Token Plan Individual" },
 	{ id: "radius", envVar: "RADIUS_API_KEY", label: "Radius" },
+	{ id: "routerai", envVar: "ROUTERAI_API_KEY", label: "RouterAI" },
 	{ id: "together", envVar: "TOGETHER_API_KEY", label: "Together" },
 	{ id: "typesafe", envVar: "TYPESAFE_API_KEY", label: "TypeSafe" },
 	{ id: "vercel-ai-gateway", envVar: "AI_GATEWAY_API_KEY", label: "Vercel AI Gateway" },
