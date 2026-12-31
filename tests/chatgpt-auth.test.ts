@@ -6,6 +6,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import type { ChatGPTStatus } from "../src/core/contracts/chatgpt.ts";
+import { completedWithin } from "./completion.ts";
 const require = createRequire(import.meta.url);
 const { createChatGPT, fileStore, allowedAuthEndpoint, SCOPES } = require("../electron/chatgpt.cjs");
 const { privateKey, publicKey } = await generateKeyPair("RS256");
@@ -239,6 +241,117 @@ test("account catalog is scoped, visibility filtered, and cleared on disconnect"
 		assert.deepEqual((await f.service.models()).models, [{ id: "gpt-5", name: "Scratch model" }]);
 		await f.service.logout(f.saved.activeId);
 		assert.deepEqual((await f.service.models()).models, []);
+	} finally { f.service.close(); }
+});
+
+test("transient model discovery failure does not make a subscribed model unavailable for this turn", async () => {
+	let attempts = 0;
+	const f = await loggedIn({ provider: async (target) => {
+		if (!target.endsWith("/models")) return undefined;
+		if (++attempts === 1) return new Response("temporarily unavailable", { status: 503 });
+		return Response.json({ models: [{ slug: "gpt-5", display_name: "Scratch model", visibility: "list" }] });
+	} });
+	try {
+		const catalog = await f.service.models();
+		assert.deepEqual(catalog.models, [{ id: "gpt-5", name: "Scratch model" }], "a single recoverable discovery failure should not refuse a selected model");
+		const lease = await f.rawLease(false, { expectedAccountId: catalog.accountId, expectedAuthorityRevision: catalog.authorityRevision, selectedModelId: "gpt-5" });
+		assert.equal(lease.accessToken, "scratch-oauth-token");
+		assert.equal(attempts, 2);
+	} finally { f.service.close(); }
+});
+
+test("transient coded transport failure retries discovery without retrying auth or abort", async () => {
+	for (const [failure, retry] of [
+		[Object.assign(new Error("socket reset"), { code: "ECONNRESET" }), true],
+		[Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("socket reset"), { code: "ECONNRESET" }) }), true],
+		[Object.assign(new Error("session expired"), { code: "expired" }), false],
+		[new DOMException("aborted", "AbortError"), false],
+	] as const) {
+		let attempts = 0;
+		const f = await loggedIn({ provider: async (target) => {
+			if (!target.endsWith("/models")) return undefined;
+			if (++attempts === 1) throw failure;
+			return Response.json({ models: [{ slug: "gpt-5", display_name: "Scratch model", visibility: "list" }] });
+		} });
+		try {
+			const catalog = await f.service.models();
+			assert.equal(attempts, retry ? 2 : 1, `${failure.name}: ${failure.message}`);
+			assert.deepEqual(catalog.models.map((model: { id: string }) => model.id), retry ? ["gpt-5"] : []);
+		} finally { f.service.close(); }
+	}
+});
+
+test("catalog discovery does not retry auth or rate limits or keep stale models after persistent failure", async () => {
+	for (const responseStatus of [401, 403, 429, 503]) {
+		let attempts = 0;
+		const f = await loggedIn({ provider: async (target) => {
+			if (!target.endsWith("/models")) return undefined;
+			attempts++;
+			return new Response("temporarily unavailable", { status: responseStatus });
+		} });
+		try {
+			const catalog = await f.service.models();
+			assert.deepEqual(catalog.models, []);
+			assert.equal(attempts, responseStatus === 503 ? 2 : 1);
+			await assert.rejects(f.rawLease(false, { expectedAccountId: catalog.accountId, expectedAuthorityRevision: catalog.authorityRevision, selectedModelId: "gpt-5" }), /catalog/);
+		} finally { f.service.close(); }
+	}
+});
+
+test("revoking catalog authority during discovery prevents a second request", async () => {
+	let attempts = 0;
+	let close!: () => void;
+	const f = await loggedIn({ provider: async (target) => {
+		if (!target.endsWith("/models")) return undefined;
+		attempts++;
+		close();
+		return new Response("temporarily unavailable", { status: 503 });
+	} });
+	close = () => f.service.close();
+	const catalog = await f.service.models();
+	assert.deepEqual(catalog.models, []);
+	assert.equal(attempts, 1);
+});
+
+test("catalog reads publish status without requesting another catalog read", async () => {
+	let discoveryStatus = 200;
+	const catalogPushes: boolean[] = [];
+	// This test starts with an existing synthetic connection. Discovery does not
+	// need to exercise OAuth or open a loopback listener.
+	const state = initial();
+	state.activeId = "scratch-account";
+	state.registrations.push({ id: state.activeId, clientId: "scratch-client", issuer: "https://auth.openai.com", subject: "scratch-user", tokens: { idToken: "scratch-id", accessToken: "scratch-access", scopes: SCOPES, expiresAt: Date.now() + 3600000 } });
+	const f = fixture({
+		state,
+		change: (packet) => { catalogPushes.push(packet.notifyCatalogReaders); },
+		provider: async (target) => target.endsWith("/models") && discoveryStatus !== 200
+			? new Response(null, { status: discoveryStatus })
+			: undefined,
+	});
+	try {
+		const healthy = await f.service.models();
+		const before = catalogPushes.length;
+		discoveryStatus = 503;
+		const first = await f.service.models(false);
+		assert.deepEqual(first.models, []);
+		assert.equal(first.status.accounts[0].connected, true);
+		assert.match(first.status.catalogError, /model catalog is unavailable/);
+		assert.ok(first.authorityRevision > healthy.authorityRevision);
+		assert.deepEqual(catalogPushes.slice(before), [false]);
+
+		assert.equal((await f.service.models(false)).status.catalogError, first.status.catalogError);
+		assert.deepEqual(catalogPushes.slice(before), [false, false]);
+
+		discoveryStatus = 200;
+		const recovered = await f.service.models(false);
+		assert.deepEqual(recovered.models, healthy.models);
+		assert.equal(recovered.status.catalogError, null);
+		assert.deepEqual(catalogPushes.slice(before), [false, false, false]);
+
+		discoveryStatus = 503;
+		await f.service.models();
+		assert.deepEqual(catalogPushes.slice(before), [false, false, false, true]);
+		assert.equal(f.writeCount, 0);
 	} finally { f.service.close(); }
 });
 
@@ -611,10 +724,17 @@ test("disconnect persistence failure is not reported as local forgetting and lea
 	} finally { f.service.close(); }
 });
 
-test("one app-wide background preference defaults ON over legacy OFF, persists with zero accounts, and never changes on auth/account operations", async () => {
+for (const holdToken of [false, true]) test(`one app-wide background preference defaults ON over legacy OFF, persists with zero accounts, and never changes on auth/account operations${holdToken ? " (completion held beyond old wait budget)" : ""}`, async () => {
 	const first = await loggedIn(); first.service.close();
 	const legacy = structuredClone(first.saved); legacy.registrations[0].background = false;
-	const f = fixture({ state: legacy });
+	const tokenEntered = deferred(), releaseToken = deferred();
+	let completion = deferred<ChatGPTStatus>();
+	const change = ({ status }: { status: ChatGPTStatus }) => { if (!status.pending) completion.resolve(status); };
+	const f = fixture({ state: legacy, change, token: async (form, url) => {
+		tokenEntered.resolve();
+		if (holdToken) await releaseToken.promise;
+		return Response.json({ access_token: "scratch-oauth-token", refresh_token: "scratch-refresh", id_token: await signed(form.get("client_id")!, url.searchParams.get("nonce")!), token_type: "Bearer", expires_in: 3600, scope: SCOPES.join(" ") });
+	} });
 	try {
 		assert.equal((await f.service.status()).allowBackgroundUse, true, "absent new setting ignores legacy per-account OFF");
 		await f.service.lease(true);
@@ -624,21 +744,43 @@ test("one app-wide background preference defaults ON over legacy OFF, persists w
 		await f.service.lease(false);
 		const id = f.saved.activeId;
 		await f.service.select(id); assert.equal((await f.service.status()).allowBackgroundUse, false);
-		await f.service.login(id); await f.callback();
-		for (let i = 0; i < 100 && (await f.service.status()).pending; i++) await new Promise((r) => setImmediate(r));
+		// A fresh signal per attempt: the fixture's original changed promise
+		// was already resolved by earlier account/consent notifications.
+		completion = deferred<ChatGPTStatus>();
+		await f.service.login(id);
+		const response = await f.callback(); assert.equal(response.status, 200); await response.text();
+		const waiting = completedWithin(completion.promise, "returning verified sign-in");
+		let settled = false; void waiting.then(() => { settled = true; }, () => { settled = true; });
+		if (holdToken) {
+			await completedWithin(tokenEntered.promise, "held token request");
+			// Regression only: exhaust the OLD wait while real completion is
+			// explicitly held, rather than relying on machine speed or sleeps.
+			for (let i = 0; i < 100 && (await f.service.status()).pending; i++) await new Promise((r) => setImmediate(r));
+			assert.equal((await f.service.status()).pending, true);
+			assert.equal(f.saved.registrations[0].background, false, "the old assertion would run before replacement was saved");
+			assert.equal(settled, false, "the corrected wait must still await completion");
+			releaseToken.resolve();
+		}
+		const status = await waiting;
+		assert.equal(status.pending, false); assert.equal(status.error, null, "reconnecting must actually succeed");
+		assert.equal(status.activeId, id); assert.equal(status.accounts[0]!.connected, true);
 		assert.equal(f.saved.allowBackgroundUse, false, "reconnecting cannot overwrite app preference");
 		assert.equal(f.saved.registrations[0].background, undefined, "new verified registrations omit obsolete per-account preference");
 		await f.service.disconnect(f.saved.activeId);
 		assert.deepEqual(f.saved.registrations, []); assert.equal(f.saved.allowBackgroundUse, false);
-		const restarted = fixture({ state: f.saved });
+		const restarted = fixture({ state: f.saved, change });
 		try {
 			assert.equal((await restarted.service.status()).allowBackgroundUse, false, "zero-account restart preserves global OFF");
-			await restarted.service.login(); await restarted.callback();
-			for (let i = 0; i < 100 && (await restarted.service.status()).pending; i++) await new Promise((r) => setImmediate(r));
+			completion = deferred<ChatGPTStatus>();
+			await restarted.service.login();
+			const response = await restarted.callback(); assert.equal(response.status, 200); await response.text();
+			const status = await completedWithin(completion.promise, "verified sign-in after zero-account restart");
+			assert.equal(status.pending, false); assert.equal(status.error, null);
+			assert.notEqual(status.activeId, null); assert.equal(status.accounts[0]!.connected, true);
 			assert.equal(restarted.saved.allowBackgroundUse, false);
 			await restarted.service.consent(true); assert.equal(restarted.saved.allowBackgroundUse, true);
 		} finally { restarted.service.close(); }
-	} finally { f.service.close(); }
+	} finally { releaseToken.resolve(); f.service.close(); }
 });
 
 test("private leases bind active account, authority revision and raw visible model membership", async () => {
