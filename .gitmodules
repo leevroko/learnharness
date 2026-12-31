@@ -1,0 +1,3 @@
+[submodule "tools/tinyasr-openai-server"]
+	path = tools/tinyasr-openai-server
+	url = git@github.com:leevroko/tinyasr-openai-server.git
