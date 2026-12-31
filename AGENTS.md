@@ -8,6 +8,12 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 <!-- END:nextjs-agent-rules -->
 
+# Публичный форк: правило приватности
+
+Этот репозиторий публичный, сделать его приватным нельзя. Не коммить и не пушь сюда приватную информацию: API-ключи, токены, пароли, содержимое `~/.pi`, `~/.config`, `~/.ssh`, личных vault, локальные конфиги, персональные данные, транскрипты и приватные адреса (кроме технической ссылки сабмодуля `tools/tinyasr-openai-server`). Перед коммитом проверяй `git diff` и новые файлы на секреты и приватные данные.
+
+Сабмодуль `tools/tinyasr-openai-server` указывает на приватный репозиторий: в публичном форке хранится только URL и ссылка на коммит, файлы сабмодуля в публичную историю не попадают. Не добавляй в публичный форк секреты и приватные данные из него.
+
 # No guessing
 
 All design authority belongs to the human. **Never guess a design or implementation decision.** If anything is ambiguous — naming, behavior, data shapes, UX, defaults, scope boundaries, prompt wording — STOP and ask with the ask-user-question tool before proceeding. If you are "a little unsure," you are unsure: ask. A wrong guess is far more expensive than a question. Ask early, ask specific, one question per call.
