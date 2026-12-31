@@ -205,6 +205,177 @@ function batchSession(config: DictationRunConfig, events: SessionEvents): Dictat
 	};
 }
 
+/** Derive the TinyASR-style streaming WebSocket URL from the custom base URL.
+ * Existing OpenAI-compatible servers that do not implement this endpoint fail
+ * the handshake and fall back to the batch route, so custom keeps working. */
+export function customDictationStreamUrl(baseUrl: string, config: DictationRunConfig): string | null {
+	try {
+		const url = new URL(baseUrl);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+		url.pathname = `${url.pathname.replace(/\/+$/, "")}/audio/transcriptions/stream`;
+		url.search = new URLSearchParams({ language: config.language, model: config.customModel }).toString();
+		return url.toString();
+	} catch {
+		return null;
+	}
+}
+
+/** Custom engine: stream PCM to {baseUrl}/audio/transcriptions/stream while
+ * recording, keeping the full recording buffered for a batch fallback when a
+ * custom server does not speak the streaming protocol. The transcript stays
+ * deferred until Finish, matching the other dictation engines. */
+function customStreamingSession(config: DictationRunConfig, events: SessionEvents): DictationSession {
+	const WS_CONNECTING = 0;
+	const WS_OPEN = 1;
+	const done = completion();
+	let socket: WebSocket | null = null;
+	let fallback: DictationSession | null = null;
+	let ended = false;
+	let finishing = false;
+	let streamingFailed = false;
+	let readyCalled = false;
+	let frames: Int16Array[] = [];
+	let pending: Int16Array[] = [];
+	let bytes = 0;
+	let safety: ReturnType<typeof setTimeout> | undefined;
+	let endTimer: ReturnType<typeof setTimeout> | undefined;
+	const markReady = () => {
+		if (readyCalled || ended) return;
+		readyCalled = true;
+		events.ready();
+	};
+	const cleanupSocket = () => {
+		clearTimeout(safety);
+		clearTimeout(endTimer);
+		safety = undefined;
+		endTimer = undefined;
+		const ws = socket;
+		socket = null;
+		pending = [];
+		try { ws?.close(); } catch {}
+	};
+	const finishFallback = () => {
+		if (ended || fallback) return;
+		cleanupSocket();
+		streamingFailed = true;
+		const batch = batchSession(config, events);
+		fallback = batch;
+		for (const frame of frames) batch.push(frame);
+		batch.finish();
+		void batch.result.then(
+			text => { if (!ended) { ended = true; done.resolve(text); } },
+			error => { if (!ended) { ended = true; done.reject(error); } },
+		);
+	};
+	const finishWith = (text: string) => {
+		if (ended) return;
+		ended = true;
+		cleanupSocket();
+		done.resolve(text);
+	};
+	const failStream = () => {
+		if (ended) return;
+		if (finishing) { finishFallback(); return; }
+		streamingFailed = true;
+		cleanupSocket();
+		markReady();
+	};
+	const sendEnd = () => {
+		if (!socket || socket.readyState !== WS_OPEN) return;
+		try {
+			socket.send(JSON.stringify({ type: "end" }));
+			clearTimeout(safety);
+			safety = setTimeout(() => { if (!ended) finishFallback(); }, 30_000);
+		} catch {
+			finishFallback();
+		}
+	};
+	const openSocket = () => {
+		if (ended || streamingFailed) return;
+		const url = customDictationStreamUrl(config.customBaseUrl, config);
+		if (!url) { failStream(); return; }
+		let ws: WebSocket;
+		try { ws = new WebSocket(url); }
+		catch { failStream(); return; }
+		socket = ws;
+		const live = () => !ended && !streamingFailed && socket === ws;
+		ws.addEventListener("open", () => {
+			if (!live()) return;
+			if (finishing) {
+				try { for (const frame of pending) ws.send(frame); }
+				catch { finishFallback(); return; }
+				pending = [];
+				markReady();
+				sendEnd();
+				return;
+			}
+			try { for (const frame of pending) ws.send(frame); }
+			catch { failStream(); return; }
+			pending = [];
+			markReady();
+		});
+		ws.addEventListener("message", (event) => {
+			if (!live()) return;
+			let message: { type?: unknown; text?: unknown; message?: unknown };
+			try { message = JSON.parse(String(event.data)) as typeof message; }
+			catch { return; }
+			if (message.type === "done" && typeof message.text === "string") { finishWith(message.text); return; }
+			if (message.type === "error") { failStream(); }
+		});
+		ws.addEventListener("error", failStream);
+		ws.addEventListener("close", () => {
+			if (!live()) return;
+			socket = null;
+			if (finishing) finishFallback();
+			else failStream();
+		});
+	};
+	return {
+		result: done.result,
+		connect: openSocket,
+		push(frame) {
+			if (ended || finishing) return;
+			const remaining = DICTATION_MAX_PCM_BYTES - bytes;
+			if (frame.byteLength > remaining) frame = frame.slice(0, remaining / 2);
+			if (!frame.length) return;
+			frames.push(frame);
+			bytes += frame.byteLength;
+			if (!streamingFailed) {
+				if (socket?.readyState === WS_OPEN) {
+					try { socket.send(frame); } catch { failStream(); }
+				} else {
+					pending.push(frame);
+				}
+			}
+			if (bytes >= DICTATION_MAX_PCM_BYTES) events.limit();
+		},
+		finish() {
+			if (ended || finishing) return;
+			finishing = true;
+			if (streamingFailed || !socket) { finishFallback(); return; }
+			if (socket.readyState === WS_OPEN) {
+				sendEnd();
+				return;
+			}
+			if (socket.readyState === WS_CONNECTING) {
+				safety = setTimeout(() => { if (!ended) finishFallback(); }, 10_000);
+				return;
+			}
+			finishFallback();
+		},
+		cancel() {
+			if (ended) return;
+			ended = true;
+			cleanupSocket();
+			if (fallback) fallback.cancel();
+			frames = [];
+			pending = [];
+			done.resolve("");
+		},
+	};
+}
+
 /** Refuse missing setup before opening the mic. No other engine is tried. */
 export async function startDictationSession(config: ConfirmedDictationRunConfig, events: SessionEvents, signal: AbortSignal): Promise<DictationSession> {
 	if (config.engine === "deepgram") {
@@ -218,6 +389,7 @@ export async function startDictationSession(config: ConfirmedDictationRunConfig,
 		if (!response.ok || !dictationSetupReady(config.engine, config, null, status.model?.state === "ready")) throw new DictationSetupError("Download the Parakeet speech model");
 	} else if (config.engine === "custom") {
 		if (!dictationSetupReady(config.engine, config, null, false)) throw new DictationSetupError("Set up the transcription server");
+		return customStreamingSession(config, events);
 	} else {
 		const response = await fetch("/api/keys", { signal });
 		const body = await response.json() as { keys?: { id: string; present: boolean }[] };
